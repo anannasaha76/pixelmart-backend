@@ -2268,7 +2268,7 @@ function formatAdminProduct(p) {
 app.get("/api/admin/products", verifyToken, verifyAdmin, async (req, res) => {
   try {
     const db = getDB()
-    const { status } = req.query
+    const { status, page = "1", limit = "10" } = req.query
     const filter = {}
     if (
       typeof status === "string" &&
@@ -2277,14 +2277,34 @@ app.get("/api/admin/products", verifyToken, verifyAdmin, async (req, res) => {
       filter.status = status
     }
 
-    const products = await db
-      .collection("products")
-      .find(filter)
-      .sort({ createdAt: -1 })
-      .toArray()
+    const pageNum = Math.max(1, Number.parseInt(String(page), 10) || 1)
+    const limitNum = Math.min(
+      50,
+      Math.max(1, Number.parseInt(String(limit), 10) || 10)
+    )
+    const skip = (pageNum - 1) * limitNum
+
+    const [products, total] = await Promise.all([
+      db
+        .collection("products")
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limitNum)
+        .toArray(),
+      db.collection("products").countDocuments(filter),
+    ])
+
+    const totalPages = Math.max(1, Math.ceil(total / limitNum))
 
     return res.json({
       products: products.map(formatAdminProduct),
+      pagination: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages,
+      },
     })
   } catch (err) {
     console.error("GET /api/admin/products error:", err)
