@@ -1906,6 +1906,209 @@ app.patch("/api/seller/profile", verifyToken, verifySeller, async (req, res) => 
   }
 })
 
+// Admin Dashboard Overview endpoint (written in index.js)
+app.get("/api/admin/overview", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+
+    const [
+      userStatsAgg,
+      productStatsAgg,
+      pendingSellerAppsCount,
+      orderStatsAgg,
+      monthlySalesRevenue,
+      monthlyRegistrations,
+      categoryDistribution,
+    ] = await Promise.all([
+      db
+        .collection("user")
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              totalUsers: { $sum: 1 },
+              totalSellers: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$role", "buyer"] } }, "seller"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              totalBuyers: {
+                $sum: {
+                  $cond: [
+                    { $eq: [{ $toLower: { $ifNull: ["$role", "buyer"] } }, "buyer"] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("products")
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              totalProducts: { $sum: 1 },
+              pendingProducts: {
+                $sum: { $cond: [{ $eq: ["$status", "Pending"] }, 1, 0] },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("user")
+        .countDocuments({ "sellerApplication.status": "Pending" }),
+
+      db
+        .collection("orders")
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              totalOrders: { $sum: 1 },
+              verifiedGrossRevenue: {
+                $sum: {
+                  $cond: [
+                    { $eq: ["$paymentStatus", "Paid"] },
+                    { $ifNull: ["$totalAmount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("orders")
+        .aggregate([
+          { $match: { paymentStatus: "Paid", createdAt: { $ne: null } } },
+          {
+            $addFields: {
+              parsedDate: { $toDate: "$createdAt" },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                $dateToString: { format: "%Y-%m", date: "$parsedDate" },
+              },
+              orders: { $sum: 1 },
+              revenue: { $sum: { $ifNull: ["$totalAmount", 0] } },
+            },
+          },
+          { $sort: { _id: 1 } },
+          { $limit: 12 },
+          {
+            $project: {
+              _id: 0,
+              month: "$_id",
+              orders: 1,
+              revenue: { $round: ["$revenue", 2] },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("user")
+        .aggregate([
+          { $match: { createdAt: { $ne: null } } },
+          {
+            $addFields: {
+              parsedDate: { $toDate: "$createdAt" },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                $dateToString: { format: "%Y-%m", date: "$parsedDate" },
+              },
+              users: { $sum: 1 },
+            },
+          },
+          { $sort: { _id: 1 } },
+          { $limit: 12 },
+          {
+            $project: {
+              _id: 0,
+              month: "$_id",
+              users: 1,
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("products")
+        .aggregate([
+          {
+            $group: {
+              _id: { $ifNull: ["$category", "Uncategorized"] },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { count: -1 } },
+          {
+            $project: {
+              _id: 0,
+              category: "$_id",
+              count: 1,
+            },
+          },
+        ])
+        .toArray(),
+    ])
+
+    const userStats = userStatsAgg[0] ?? {
+      totalUsers: 0,
+      totalSellers: 0,
+      totalBuyers: 0,
+    }
+    const productStats = productStatsAgg[0] ?? {
+      totalProducts: 0,
+      pendingProducts: 0,
+    }
+    const orderStats = orderStatsAgg[0] ?? {
+      totalOrders: 0,
+      verifiedGrossRevenue: 0,
+    }
+
+    return res.json({
+      stats: {
+        totalUsers: userStats.totalUsers,
+        totalSellers: userStats.totalSellers,
+        totalBuyers: userStats.totalBuyers,
+        totalProducts: productStats.totalProducts,
+        pendingProductApprovals: productStats.pendingProducts,
+        pendingSellerApprovals: pendingSellerAppsCount,
+        pendingApprovals: productStats.pendingProducts + pendingSellerAppsCount,
+        totalOrders: orderStats.totalOrders,
+        verifiedGrossRevenue: Number(
+          (orderStats.verifiedGrossRevenue || 0).toFixed(2)
+        ),
+      },
+      monthlySalesRevenue,
+      monthlyRegistrations,
+      categoryDistribution,
+    })
+  } catch (err) {
+    console.error("GET /api/admin/overview error:", err)
+    return res.status(500).json({ error: "Failed to load admin overview" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
