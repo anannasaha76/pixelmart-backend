@@ -232,7 +232,7 @@ async function recalculateProductRating(db, productId) {
   const [agg] = await db
     .collection("reviews")
     .aggregate([
-      { $match: { productId } },
+      { $match: { productId, status: { $ne: "Removed" } } },
       {
         $group: {
           _id: "$productId",
@@ -264,7 +264,7 @@ app.get("/api/buyer/reviews", verifyToken, verifyBuyer, async (req, res) => {
     const [reviews, paidOrders] = await Promise.all([
       db
         .collection("reviews")
-        .find({ buyerId })
+        .find({ buyerId, status: { $ne: "Removed" } })
         .sort({ createdAt: -1 })
         .toArray(),
       db
@@ -1691,6 +1691,7 @@ app.get("/api/seller/reviews", verifyToken, verifySeller, async (req, res) => {
     const { productId, rating } = req.query
     const filter = {
       productId: { $in: sellerProductIds },
+      status: { $ne: "Removed" },
     }
 
     if (typeof productId === "string" && productId.trim() !== "") {
@@ -2564,6 +2565,215 @@ app.get("/api/admin/payments", verifyToken, verifyAdmin, async (req, res) => {
   } catch (err) {
     console.error("GET /api/admin/payments error:", err)
     return res.status(500).json({ error: "Failed to load payments" })
+  }
+})
+
+// Admin Review Management endpoints (written in index.js)
+app.get("/api/admin/reviews", verifyToken, verifyAdmin, async (_req, res) => {
+  try {
+    const db = getDB()
+    const reviews = await db
+      .collection("reviews")
+      .find({ status: { $ne: "Removed" } })
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    return res.json({
+      reviews: reviews.map((r) => ({
+        id: r._id.toString(),
+        productId: r.productId || "",
+        productName: r.productName || "Digital Product",
+        buyerId: r.buyerId || "",
+        buyerName: r.buyerName || "Buyer",
+        rating: Number(r.rating ?? 5),
+        comment: r.comment || "",
+        createdAt: r.createdAt || null,
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/admin/reviews error:", err)
+    return res.status(500).json({ error: "Failed to load reviews" })
+  }
+})
+
+app.delete(
+  "/api/admin/reviews/:reviewId",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { reviewId } = req.params
+      if (!ObjectId.isValid(reviewId)) {
+        return res.status(400).json({ error: "Invalid review ID" })
+      }
+
+      const { moderationReason } = req.body || {}
+      const trimmedReason =
+        typeof moderationReason === "string" ? moderationReason.trim() : ""
+
+      if (trimmedReason.length < 5) {
+        return res.status(400).json({
+          error:
+            "A moderation reason (at least 5 characters) is required to remove a review.",
+        })
+      }
+
+      const db = getDB()
+      const removed = await db.collection("reviews").findOneAndUpdate(
+        { _id: new ObjectId(reviewId), status: { $ne: "Removed" } },
+        {
+          $set: {
+            status: "Removed",
+            moderationReason: trimmedReason,
+            moderatedAt: new Date().toISOString(),
+            moderatedBy: req.user.id,
+          },
+        },
+        { returnDocument: "after" }
+      )
+
+      if (!removed) {
+        return res.status(404).json({ error: "Review not found" })
+      }
+
+      // Recalculate product rating excluding removed reviews
+      if (removed.productId) {
+        const [agg] = await db
+          .collection("reviews")
+          .aggregate([
+            {
+              $match: {
+                productId: removed.productId,
+                status: { $ne: "Removed" },
+              },
+            },
+            {
+              $group: {
+                _id: "$productId",
+                averageRating: { $avg: "$rating" },
+                reviewCount: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray()
+
+        const averageRating = agg ? Number(agg.averageRating.toFixed(2)) : 0
+        const reviewCount = agg ? agg.reviewCount : 0
+        const productFilter = ObjectId.isValid(removed.productId)
+          ? { _id: new ObjectId(removed.productId) }
+          : { id: removed.productId }
+
+        await db
+          .collection("products")
+          .updateOne(productFilter, { $set: { averageRating, reviewCount } })
+      }
+
+      return res.json({
+        removedId: reviewId,
+        moderationReason: trimmedReason,
+      })
+    } catch (err) {
+      console.error("DELETE /api/admin/reviews/:reviewId error:", err)
+      return res.status(500).json({ error: "Failed to remove review" })
+    }
+  }
+)
+
+// Admin Profile endpoints (written in index.js)
+app.get("/api/admin/profile", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const user = await db.collection("user").findOne(userIdFilter)
+    if (!user) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: user.id || user._id.toString(),
+        name: user.name || "",
+        email: user.email || "",
+        image: user.image || "",
+        phone: user.phone || "",
+        bio: user.bio || "",
+        role: user.role || "Admin",
+        status: user.status || "Active",
+      },
+    })
+  } catch (err) {
+    console.error("GET /api/admin/profile error:", err)
+    return res.status(500).json({ error: "Failed to load admin profile" })
+  }
+})
+
+app.patch("/api/admin/profile", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    // Only permit name, image, phone, bio; never role/status/email
+    const { name, image, phone, bio } = req.body || {}
+    const trimmedName = typeof name === "string" ? name.trim() : ""
+    const trimmedImage = typeof image === "string" ? image.trim() : ""
+    const trimmedPhone = typeof phone === "string" ? phone.trim() : ""
+    const trimmedBio = typeof bio === "string" ? bio.trim() : ""
+
+    if (trimmedName.length < 2) {
+      return res
+        .status(400)
+        .json({ error: "Name must be at least 2 characters." })
+    }
+
+    if (trimmedImage) {
+      try {
+        const parsed = new URL(trimmedImage)
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return res.status(400).json({ error: "Invalid profile image URL." })
+        }
+      } catch {
+        return res.status(400).json({ error: "Invalid profile image URL." })
+      }
+    }
+
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const updated = await db.collection("user").findOneAndUpdate(
+      userIdFilter,
+      {
+        $set: {
+          name: trimmedName,
+          image: trimmedImage || null,
+          phone: trimmedPhone,
+          bio: trimmedBio,
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" }
+    )
+
+    if (!updated) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: updated.id || updated._id.toString(),
+        name: updated.name || "",
+        email: updated.email || "",
+        image: updated.image || "",
+        phone: updated.phone || "",
+        bio: updated.bio || "",
+        role: updated.role || "Admin",
+        status: updated.status || "Active",
+      },
+    })
+  } catch (err) {
+    console.error("PATCH /api/admin/profile error:", err)
+    return res.status(500).json({ error: "Failed to update admin profile" })
   }
 })
 
