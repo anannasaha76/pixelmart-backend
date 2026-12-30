@@ -2777,6 +2777,179 @@ app.patch("/api/admin/profile", verifyToken, verifyAdmin, async (req, res) => {
   }
 })
 
+// Public Explore Products endpoint (search + filter + sort + pagination; written in index.js)
+app.get("/api/products", async (req, res) => {
+  try {
+    const db = getDB()
+    const {
+      q = "",
+      category = "",
+      minPrice = "",
+      maxPrice = "",
+      minRating = "",
+      fileType = "",
+      sort = "newest",
+      page = "1",
+      limit = "9",
+    } = req.query
+
+    const pageNum = Math.max(1, Number.parseInt(String(page), 10) || 1)
+    const limitNum = Math.min(
+      48,
+      Math.max(1, Number.parseInt(String(limit), 10) || 9)
+    )
+    const skip = (pageNum - 1) * limitNum
+
+    // Strictly return only Approved products to public users
+    const match = { status: "Approved" }
+
+    if (typeof category === "string" && category.trim() !== "") {
+      match.category = category.trim()
+    }
+
+    if (typeof fileType === "string" && fileType.trim() !== "") {
+      match.fileType = fileType.trim().toUpperCase()
+    }
+
+    if (typeof minRating === "string" && minRating.trim() !== "") {
+      const parsedRating = Number(minRating)
+      if (Number.isFinite(parsedRating) && parsedRating > 0) {
+        match.averageRating = { $gte: parsedRating }
+      }
+    }
+
+    if (typeof q === "string" && q.trim() !== "") {
+      const escaped = q
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      const regex = new RegExp(escaped, "i")
+      match.$or = [
+        { name: regex },
+        { shortDescription: regex },
+        { fullDescription: regex },
+        { tags: regex },
+        { sellerName: regex },
+        { category: regex },
+      ]
+    }
+
+    const effectivePriceStages = [
+      {
+        $addFields: {
+          effectivePrice: {
+            $cond: [
+              {
+                $and: [
+                  { $ne: ["$discountPrice", null] },
+                  { $gte: ["$discountPrice", 0] },
+                ],
+              },
+              "$discountPrice",
+              "$price",
+            ],
+          },
+        },
+      },
+    ]
+
+    const priceMatch = {}
+    if (typeof minPrice === "string" && minPrice.trim() !== "") {
+      const minP = Number(minPrice)
+      if (Number.isFinite(minP) && minP >= 0) {
+        priceMatch.$gte = minP
+      }
+    }
+    if (typeof maxPrice === "string" && maxPrice.trim() !== "") {
+      const maxP = Number(maxPrice)
+      if (Number.isFinite(maxP) && maxP >= 0) {
+        priceMatch.$lte = maxP
+      }
+    }
+    if (Object.keys(priceMatch).length > 0) {
+      effectivePriceStages.push({ $match: { effectivePrice: priceMatch } })
+    }
+
+    let sortStage = { createdAt: -1 }
+    switch (String(sort)) {
+      case "price_asc":
+        sortStage = { effectivePrice: 1, createdAt: -1 }
+        break
+      case "price_desc":
+        sortStage = { effectivePrice: -1, createdAt: -1 }
+        break
+      case "popular":
+        sortStage = { totalSales: -1, averageRating: -1, createdAt: -1 }
+        break
+      default:
+        sortStage = { createdAt: -1 }
+        break
+    }
+
+    const pipeline = [
+      { $match: match },
+      ...effectivePriceStages,
+      {
+        $facet: {
+          items: [
+            { $sort: sortStage },
+            { $skip: skip },
+            { $limit: limitNum },
+            {
+              $project: {
+                _id: 0,
+                id: { $toString: "$_id" },
+                name: { $ifNull: ["$name", "Untitled Product"] },
+                category: { $ifNull: ["$category", "Uncategorized"] },
+                shortDescription: { $ifNull: ["$shortDescription", ""] },
+                thumbnail: { $ifNull: ["$thumbnail", null] },
+                price: { $ifNull: ["$price", 0] },
+                discountPrice: { $ifNull: ["$discountPrice", null] },
+                sellerId: { $ifNull: ["$sellerId", ""] },
+                sellerName: { $ifNull: ["$sellerName", "PixelMart Creator"] },
+                averageRating: { $ifNull: ["$averageRating", 0] },
+                reviewCount: { $ifNull: ["$reviewCount", 0] },
+                totalSales: { $ifNull: ["$totalSales", 0] },
+                fileType: { $ifNull: ["$fileType", "ZIP"] },
+                fileSize: { $ifNull: ["$fileSize", "—"] },
+                createdAt: 1,
+              },
+            },
+          ],
+          totalCount: [{ $count: "count" }],
+        },
+      },
+    ]
+
+    const [result, availableFileTypes] = await Promise.all([
+      db.collection("products").aggregate(pipeline).toArray(),
+      db
+        .collection("products")
+        .distinct("fileType", { status: "Approved" }),
+    ])
+
+    const items = result[0]?.items ?? []
+    const total = result[0]?.totalCount?.[0]?.count ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / limitNum))
+
+    return res.json({
+      products: items,
+      pagination: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages,
+      },
+      fileTypes: availableFileTypes
+        .filter((ft) => typeof ft === "string" && ft.trim() !== "")
+        .map((ft) => ft.toUpperCase())
+        .sort(),
+    })
+  } catch (err) {
+    console.error("GET /api/products error:", err)
+    return res.status(500).json({ error: "Failed to load products" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
