@@ -2950,6 +2950,122 @@ app.get("/api/products", async (req, res) => {
   }
 })
 
+// Public Product Details endpoint (Approved products only; written in index.js)
+app.get("/api/products/:productId", async (req, res) => {
+  try {
+    const { productId } = req.params
+    if (!ObjectId.isValid(productId)) {
+      return res.status(404).json({ error: "Product not found" })
+    }
+
+    const db = getDB()
+    const product = await db.collection("products").findOne({
+      _id: new ObjectId(productId),
+      status: "Approved",
+    })
+
+    if (!product) {
+      return res.status(404).json({ error: "Product not found" })
+    }
+
+    const reviews = await db
+      .collection("reviews")
+      .find({ productId, status: { $ne: "Removed" } })
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    return res.json({
+      product: {
+        id: product._id.toString(),
+        name: product.name || "Untitled Product",
+        category: product.category || "Uncategorized",
+        shortDescription: product.shortDescription || "",
+        fullDescription: product.fullDescription || "",
+        thumbnail: product.thumbnail || null,
+        previewImages: Array.isArray(product.previewImages)
+          ? product.previewImages
+          : [],
+        price: Number(product.price ?? 0),
+        discountPrice:
+          product.discountPrice !== null && product.discountPrice !== undefined
+            ? Number(product.discountPrice)
+            : null,
+        sellerId: product.sellerId || "",
+        sellerName: product.sellerName || "PixelMart Creator",
+        averageRating: Number(product.averageRating ?? 0),
+        reviewCount: Number(product.reviewCount ?? reviews.length),
+        totalSales: Number(product.totalSales ?? 0),
+        fileType: product.fileType || "ZIP",
+        fileSize: product.fileSize || "—",
+        tags: Array.isArray(product.tags) ? product.tags : [],
+        createdAt: product.createdAt || null,
+        updatedAt: product.updatedAt || null,
+      },
+      reviews: reviews.map((r) => ({
+        id: r._id.toString(),
+        buyerId: r.buyerId || "",
+        buyerName: r.buyerName || "Verified Buyer",
+        buyerImage: r.buyerImage || null,
+        rating: Number(r.rating ?? 5),
+        comment: r.comment || "",
+        createdAt: r.createdAt || null,
+        updatedAt: r.updatedAt || null,
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/products/:productId error:", err)
+    return res.status(500).json({ error: "Failed to load product details" })
+  }
+})
+
+// Check whether the logged-in user can submit/edit a review for this product
+app.get(
+  "/api/products/:productId/review-status",
+  verifyToken,
+  async (req, res) => {
+    try {
+      const { productId } = req.params
+      const db = getDB()
+
+      if (String(req.user.role || "").toLowerCase() !== "buyer") {
+        return res.json({
+          canReview: false,
+          hasPurchased: false,
+          existingReview: null,
+        })
+      }
+
+      const [paidOrder, existingReview] = await Promise.all([
+        db.collection("orders").findOne({
+          buyerId: req.user.id,
+          paymentStatus: "Paid",
+          "items.productId": productId,
+        }),
+        db.collection("reviews").findOne({
+          buyerId: req.user.id,
+          productId,
+          status: { $ne: "Removed" },
+        }),
+      ])
+
+      return res.json({
+        hasPurchased: Boolean(paidOrder),
+        canReview: Boolean(paidOrder) && !existingReview,
+        existingReview: existingReview
+          ? {
+              id: existingReview._id.toString(),
+              rating: Number(existingReview.rating ?? 5),
+              comment: existingReview.comment || "",
+            }
+          : null,
+      })
+    } catch (err) {
+      console.error("GET /api/products/:productId/review-status error:", err)
+      return res.status(500).json({ error: "Failed to check review status" })
+    }
+  }
+)
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
