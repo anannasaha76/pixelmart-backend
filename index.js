@@ -2378,6 +2378,102 @@ app.delete(
   }
 )
 
+// Admin Order Management endpoint (read-only payment status; written in index.js)
+app.get("/api/admin/orders", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+    const { search, status } = req.query
+
+    const orders = await db
+      .collection("orders")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    const buyerIds = Array.from(
+      new Set(orders.map((o) => o.buyerId).filter(Boolean))
+    )
+
+    const buyerObjectIds = buyerIds
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id))
+
+    const users =
+      buyerIds.length > 0
+        ? await db
+            .collection("user")
+            .find(
+              {
+                $or: [
+                  { id: { $in: buyerIds } },
+                  ...(buyerObjectIds.length > 0
+                    ? [{ _id: { $in: buyerObjectIds } }]
+                    : []),
+                ],
+              },
+              { projection: { name: 1, email: 1, id: 1 } }
+            )
+            .toArray()
+        : []
+
+    const userMap = new Map()
+    for (const u of users) {
+      if (u.id) userMap.set(u.id, u)
+      userMap.set(u._id.toString(), u)
+    }
+
+    let formatted = orders.map((order) => {
+      const buyer = userMap.get(order.buyerId)
+      return {
+        id: order._id.toString(),
+        orderNumber: order.orderNumber || order._id.toString(),
+        buyerId: order.buyerId || "",
+        buyerName: order.buyerName || buyer?.name || "Buyer",
+        buyerEmail: order.buyerEmail || buyer?.email || "—",
+        items: Array.isArray(order.items)
+          ? order.items.map((item) => ({
+              productId: item.productId || "",
+              name: item.name || "Digital Product",
+              price: Number(item.price ?? 0),
+              quantity: Number(item.quantity ?? 1),
+            }))
+          : [],
+        subtotal: Number(order.subtotal ?? order.totalAmount ?? 0),
+        discount: Number(order.discount ?? 0),
+        totalAmount: Number(order.totalAmount ?? 0),
+        paymentStatus: order.paymentStatus || "Pending",
+        orderStatus: order.orderStatus || "Processing",
+        paymentGateway: order.paymentGateway || "Stripe",
+        transactionId: order.transactionId || "—",
+        createdAt: order.createdAt || null,
+        paidAt: order.paidAt || null,
+      }
+    })
+
+    if (typeof status === "string" && status.trim() !== "" && status !== "All") {
+      const targetStatus = status.trim().toLowerCase()
+      formatted = formatted.filter(
+        (o) => o.orderStatus.toLowerCase() === targetStatus
+      )
+    }
+
+    if (typeof search === "string" && search.trim() !== "") {
+      const q = search.trim().toLowerCase()
+      formatted = formatted.filter(
+        (o) =>
+          o.id.toLowerCase().includes(q) ||
+          o.orderNumber.toLowerCase().includes(q) ||
+          o.buyerEmail.toLowerCase().includes(q)
+      )
+    }
+
+    return res.json({ orders: formatted })
+  } catch (err) {
+    console.error("GET /api/admin/orders error:", err)
+    return res.status(500).json({ error: "Failed to load orders" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
