@@ -2235,6 +2235,149 @@ app.patch(
   }
 )
 
+// Admin Product Management endpoints (written in index.js)
+function formatAdminProduct(p) {
+  return {
+    id: p._id.toString(),
+    name: p.name || "Untitled Product",
+    sellerId: p.sellerId || "",
+    sellerName: p.sellerName || "Seller",
+    category: p.category || "Uncategorized",
+    shortDescription: p.shortDescription || "",
+    fullDescription: p.fullDescription || "",
+    thumbnail: p.thumbnail || null,
+    previewImages: Array.isArray(p.previewImages) ? p.previewImages : [],
+    price: Number(p.price ?? 0),
+    discountPrice:
+      p.discountPrice !== null && p.discountPrice !== undefined
+        ? Number(p.discountPrice)
+        : null,
+    tags: Array.isArray(p.tags) ? p.tags : [],
+    fileType: p.fileType || "",
+    fileSize: p.fileSize || "",
+    status: p.status || "Pending",
+    rejectionReason: p.rejectionReason || null,
+    totalSales: Number(p.totalSales ?? 0),
+    averageRating: Number(p.averageRating ?? 0),
+    createdAt: p.createdAt || null,
+  }
+}
+
+app.get("/api/admin/products", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+    const { status } = req.query
+    const filter = {}
+    if (
+      typeof status === "string" &&
+      ["Pending", "Approved", "Rejected", "Archived"].includes(status)
+    ) {
+      filter.status = status
+    }
+
+    const products = await db
+      .collection("products")
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    return res.json({
+      products: products.map(formatAdminProduct),
+    })
+  } catch (err) {
+    console.error("GET /api/admin/products error:", err)
+    return res.status(500).json({ error: "Failed to load products" })
+  }
+})
+
+app.patch(
+  "/api/admin/products/:productId",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { productId } = req.params
+      if (!ObjectId.isValid(productId)) {
+        return res.status(400).json({ error: "Invalid product ID" })
+      }
+
+      const { action, rejectionReason } = req.body || {}
+      if (!["approve", "reject", "archive"].includes(action)) {
+        return res
+          .status(400)
+          .json({ error: "Action must be approve, reject, or archive." })
+      }
+
+      const trimmedReason =
+        typeof rejectionReason === "string" ? rejectionReason.trim() : ""
+
+      if (action === "reject" && trimmedReason.length < 5) {
+        return res.status(400).json({
+          error: "A rejection reason (at least 5 characters) is required.",
+        })
+      }
+
+      const statusMap = {
+        approve: "Approved",
+        reject: "Rejected",
+        archive: "Archived",
+      }
+
+      const updateFields = {
+        status: statusMap[action],
+        rejectionReason: action === "reject" ? trimmedReason : null,
+        updatedAt: new Date().toISOString(),
+      }
+
+      const db = getDB()
+      const updated = await db
+        .collection("products")
+        .findOneAndUpdate(
+          { _id: new ObjectId(productId) },
+          { $set: updateFields },
+          { returnDocument: "after" }
+        )
+
+      if (!updated) {
+        return res.status(404).json({ error: "Product not found" })
+      }
+
+      return res.json({ product: formatAdminProduct(updated) })
+    } catch (err) {
+      console.error("PATCH /api/admin/products/:productId error:", err)
+      return res.status(500).json({ error: "Failed to update product status" })
+    }
+  }
+)
+
+app.delete(
+  "/api/admin/products/:productId",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { productId } = req.params
+      if (!ObjectId.isValid(productId)) {
+        return res.status(400).json({ error: "Invalid product ID" })
+      }
+
+      const db = getDB()
+      const deleted = await db
+        .collection("products")
+        .findOneAndDelete({ _id: new ObjectId(productId) })
+
+      if (!deleted) {
+        return res.status(404).json({ error: "Product not found" })
+      }
+
+      return res.json({ deletedId: productId })
+    } catch (err) {
+      console.error("DELETE /api/admin/products/:productId error:", err)
+      return res.status(500).json({ error: "Failed to delete product" })
+    }
+  }
+)
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
