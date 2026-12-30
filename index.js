@@ -1499,6 +1499,94 @@ app.delete(
   }
 )
 
+// Seller Sales endpoint (written in index.js)
+app.get("/api/seller/sales", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const sellerId = req.user.id
+    const db = getDB()
+
+    const sellerProductDocs = await db
+      .collection("products")
+      .find({ sellerId }, { projection: { _id: 1 } })
+      .toArray()
+
+    const sellerProductIds = sellerProductDocs.map((p) => p._id.toString())
+    const itemMatch =
+      sellerProductIds.length > 0
+        ? {
+            $or: [
+              { "items.sellerId": sellerId },
+              { "items.productId": { $in: sellerProductIds } },
+            ],
+          }
+        : { "items.sellerId": sellerId }
+
+    const sales = await db
+      .collection("orders")
+      .aggregate([
+        { $match: { paymentStatus: "Paid" } },
+        { $unwind: "$items" },
+        { $match: itemMatch },
+        { $sort: { createdAt: -1 } },
+        {
+          $addFields: {
+            itemQuantity: { $ifNull: ["$items.quantity", 1] },
+            itemGross: {
+              $multiply: [
+                { $ifNull: ["$items.price", 0] },
+                { $ifNull: ["$items.quantity", 1] },
+              ],
+            },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            orderId: { $toString: "$_id" },
+            orderNumber: { $ifNull: ["$orderNumber", { $toString: "$_id" }] },
+            productId: "$items.productId",
+            productName: { $ifNull: ["$items.name", "Digital Product"] },
+            productThumbnail: { $ifNull: ["$items.thumbnail", null] },
+            purchaseDate: "$createdAt",
+            quantity: "$itemQuantity",
+            grossSale: { $round: ["$itemGross", 2] },
+            commission: { $round: [{ $multiply: ["$itemGross", 0.1] }, 2] },
+            netEarnings: { $round: [{ $multiply: ["$itemGross", 0.9] }, 2] },
+          },
+        },
+      ])
+      .toArray()
+
+    const summary = sales.reduce(
+      (acc, row) => ({
+        totalQuantity: acc.totalQuantity + Number(row.quantity || 0),
+        totalGrossSales: acc.totalGrossSales + Number(row.grossSale || 0),
+        totalCommission: acc.totalCommission + Number(row.commission || 0),
+        totalNetEarnings: acc.totalNetEarnings + Number(row.netEarnings || 0),
+      }),
+      {
+        totalQuantity: 0,
+        totalGrossSales: 0,
+        totalCommission: 0,
+        totalNetEarnings: 0,
+      }
+    )
+
+    return res.json({
+      sales,
+      summary: {
+        totalQuantity: summary.totalQuantity,
+        totalGrossSales: Number(summary.totalGrossSales.toFixed(2)),
+        totalCommission: Number(summary.totalCommission.toFixed(2)),
+        totalNetEarnings: Number(summary.totalNetEarnings.toFixed(2)),
+      },
+    })
+  } catch (err) {
+    console.error("GET /api/seller/sales error:", err)
+    return res.status(500).json({ error: "Failed to load seller sales" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
