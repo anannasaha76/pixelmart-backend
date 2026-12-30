@@ -1587,6 +1587,163 @@ app.get("/api/seller/sales", verifyToken, verifySeller, async (req, res) => {
   }
 })
 
+// Seller Earnings endpoint (written in index.js)
+app.get("/api/seller/earnings", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const sellerId = req.user.id
+    const db = getDB()
+
+    const sellerProductDocs = await db
+      .collection("products")
+      .find({ sellerId }, { projection: { _id: 1 } })
+      .toArray()
+
+    const sellerProductIds = sellerProductDocs.map((p) => p._id.toString())
+    const itemMatch =
+      sellerProductIds.length > 0
+        ? {
+            $or: [
+              { "items.sellerId": sellerId },
+              { "items.productId": { $in: sellerProductIds } },
+            ],
+          }
+        : { "items.sellerId": sellerId }
+
+    const history = await db
+      .collection("orders")
+      .aggregate([
+        { $match: { paymentStatus: "Paid" } },
+        { $unwind: "$items" },
+        { $match: itemMatch },
+        { $sort: { paidAt: -1, createdAt: -1 } },
+        {
+          $addFields: {
+            itemQuantity: { $ifNull: ["$items.quantity", 1] },
+            itemGross: {
+              $multiply: [
+                { $ifNull: ["$items.price", 0] },
+                { $ifNull: ["$items.quantity", 1] },
+              ],
+            },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            orderId: { $toString: "$_id" },
+            orderNumber: { $ifNull: ["$orderNumber", { $toString: "$_id" }] },
+            productName: { $ifNull: ["$items.name", "Digital Product"] },
+            date: { $ifNull: ["$paidAt", "$createdAt"] },
+            quantity: "$itemQuantity",
+            grossSale: { $round: ["$itemGross", 2] },
+            commission: { $round: [{ $multiply: ["$itemGross", 0.1] }, 2] },
+            netEarnings: { $round: [{ $multiply: ["$itemGross", 0.9] }, 2] },
+          },
+        },
+      ])
+      .toArray()
+
+    const totals = history.reduce(
+      (acc, row) => ({
+        totalGrossSales: acc.totalGrossSales + Number(row.grossSale || 0),
+        platformCommission: acc.platformCommission + Number(row.commission || 0),
+        estimatedNetEarnings:
+          acc.estimatedNetEarnings + Number(row.netEarnings || 0),
+        totalUnitsSold: acc.totalUnitsSold + Number(row.quantity || 0),
+      }),
+      {
+        totalGrossSales: 0,
+        platformCommission: 0,
+        estimatedNetEarnings: 0,
+        totalUnitsSold: 0,
+      }
+    )
+
+    return res.json({
+      summary: {
+        totalGrossSales: Number(totals.totalGrossSales.toFixed(2)),
+        platformCommission: Number(totals.platformCommission.toFixed(2)),
+        estimatedNetEarnings: Number(totals.estimatedNetEarnings.toFixed(2)),
+        totalUnitsSold: totals.totalUnitsSold,
+      },
+      earningsHistory: history,
+    })
+  } catch (err) {
+    console.error("GET /api/seller/earnings error:", err)
+    return res.status(500).json({ error: "Failed to load seller earnings" })
+  }
+})
+
+// Seller Reviews endpoint (read-only for Sellers, written in index.js)
+app.get("/api/seller/reviews", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const sellerId = req.user.id
+    const db = getDB()
+
+    const sellerProducts = await db
+      .collection("products")
+      .find({ sellerId }, { projection: { _id: 1, name: 1 } })
+      .sort({ name: 1 })
+      .toArray()
+
+    const sellerProductIds = sellerProducts.map((p) => p._id.toString())
+
+    const { productId, rating } = req.query
+    const filter = {
+      productId: { $in: sellerProductIds },
+    }
+
+    if (typeof productId === "string" && productId.trim() !== "") {
+      if (!sellerProductIds.includes(productId.trim())) {
+        return res.json({
+          reviews: [],
+          products: sellerProducts.map((p) => ({
+            id: p._id.toString(),
+            name: p.name || "Untitled Product",
+          })),
+        })
+      }
+      filter.productId = productId.trim()
+    }
+
+    if (typeof rating === "string" && rating.trim() !== "") {
+      const numericRating = Number(rating)
+      if (Number.isInteger(numericRating) && numericRating >= 1 && numericRating <= 5) {
+        filter.rating = numericRating
+      }
+    }
+
+    const reviews =
+      sellerProductIds.length > 0
+        ? await db
+            .collection("reviews")
+            .find(filter)
+            .sort({ createdAt: -1 })
+            .toArray()
+        : []
+
+    return res.json({
+      reviews: reviews.map((r) => ({
+        id: r._id.toString(),
+        productId: r.productId,
+        productName: r.productName || "Digital Product",
+        buyerName: r.buyerName || "Verified Buyer",
+        buyerImage: r.buyerImage || null,
+        rating: Number(r.rating ?? 5),
+        comment: r.comment || "",
+        createdAt: r.createdAt || null,
+      })),
+      products: sellerProducts.map((p) => ({
+        id: p._id.toString(),
+        name: p.name || "Untitled Product",
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/seller/reviews error:", err)
+    return res.status(500).json({ error: "Failed to load seller reviews" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
