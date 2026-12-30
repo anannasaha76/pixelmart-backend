@@ -1,29 +1,35 @@
-import express from 'express';
-import cors from 'cors';
-import 'dotenv/config';
-import { MongoClient } from 'mongodb';
+import express from "express"
+import cors from "cors"
+import "dotenv/config"
+
+import { connectToMongoDB } from "./config/db.js"
+import buyerRoutes from "./modules/buyer/buyer.routes.js"
+
 const app = express()
-const port = process.env.PORT ||5000
-//middleware
-app.use(express.json());
-app.use(cors());
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@cluster0.ohhbrll.mongodb.net/`);
+const port = process.env.PORT || 5000
 
-export async function connectToMongoDB() {
-    try {
-        await client.connect();
-        console.log("You successfully connected to MongoDB!");
-        return client;
-    } catch (err) {
-        console.dir(err);
-    }
-}
-const connectedClient = await connectToMongoDB();
+const allowedOrigins = (
+  process.env.FRONTEND_URL || "http://localhost:3000"
+)
+  .split(",")
+  .map((origin) => origin.trim())
 
-app.get('/', (req, res) => {
-  res.send('Hello World!')
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+  })
+)
+app.use(express.json())
+
+await connectToMongoDB()
+
+app.get("/", (req, res) => {
+  res.json({ status: "ok", service: "PixelMart API" })
 })
 
+app.use("/api/buyer", buyerRoutes)
+
 app.listen(port, () => {
-  console.log(`Example app listening on port ${port}`)
+  console.log(`PixelMart backend listening on port ${port}`)
 })
