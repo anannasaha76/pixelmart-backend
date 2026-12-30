@@ -4,7 +4,12 @@ import { ObjectId } from "mongodb"
 import "dotenv/config"
 
 import { connectToMongoDB, getDB } from "./config/db.js"
-import { verifyBuyer, verifyToken } from "./middleware/auth.js"
+import {
+  verifyAdmin,
+  verifyBuyer,
+  verifySeller,
+  verifyToken,
+} from "./middleware/auth.js"
 import buyerRoutes from "./modules/buyer/buyer.routes.js"
 
 const app = express()
@@ -485,6 +490,432 @@ app.patch("/api/buyer/profile", verifyToken, verifyBuyer, async (req, res) => {
     return res.status(500).json({ error: "Failed to update profile" })
   }
 })
+
+// Seller Dashboard Overview endpoint (written in index.js)
+app.get("/api/seller/overview", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const sellerId = req.user.id
+    const db = getDB()
+
+    const [productStatsAgg, sellerProductIdsDoc, bestSellingProducts] =
+      await Promise.all([
+        db
+          .collection("products")
+          .aggregate([
+            { $match: { sellerId } },
+            {
+              $group: {
+                _id: null,
+                totalProducts: { $sum: 1 },
+                approvedProducts: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", "Approved"] }, 1, 0],
+                  },
+                },
+                pendingProducts: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", "Pending"] }, 1, 0],
+                  },
+                },
+                rejectedProducts: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", "Rejected"] }, 1, 0],
+                  },
+                },
+                ratedCount: {
+                  $sum: {
+                    $cond: [{ $gt: [{ $ifNull: ["$reviewCount", 0] }, 0] }, 1, 0],
+                  },
+                },
+                ratingSum: {
+                  $sum: {
+                    $cond: [
+                      { $gt: [{ $ifNull: ["$reviewCount", 0] }, 0] },
+                      { $ifNull: ["$averageRating", 0] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          ])
+          .toArray(),
+
+        db
+          .collection("products")
+          .find({ sellerId }, { projection: { _id: 1 } })
+          .toArray(),
+
+        db
+          .collection("products")
+          .aggregate([
+            { $match: { sellerId } },
+            { $sort: { totalSales: -1, createdAt: -1 } },
+            { $limit: 5 },
+            {
+              $project: {
+                _id: 0,
+                id: { $toString: "$_id" },
+                name: { $ifNull: ["$name", "Untitled Product"] },
+                category: { $ifNull: ["$category", "Uncategorized"] },
+                thumbnail: { $ifNull: ["$thumbnail", null] },
+                price: { $ifNull: ["$price", 0] },
+                totalSales: { $ifNull: ["$totalSales", 0] },
+                averageRating: { $ifNull: ["$averageRating", 0] },
+                status: { $ifNull: ["$status", "Pending"] },
+              },
+            },
+          ])
+          .toArray(),
+      ])
+
+    const sellerProductIds = sellerProductIdsDoc.map((p) => p._id.toString())
+    const itemMatch =
+      sellerProductIds.length > 0
+        ? {
+            $or: [
+              { "items.sellerId": sellerId },
+              { "items.productId": { $in: sellerProductIds } },
+            ],
+          }
+        : { "items.sellerId": sellerId }
+
+    const [salesAgg, monthlyAgg] = await Promise.all([
+      db
+        .collection("orders")
+        .aggregate([
+          { $match: { paymentStatus: "Paid" } },
+          { $unwind: "$items" },
+          { $match: itemMatch },
+          {
+            $group: {
+              _id: null,
+              totalSales: { $sum: { $ifNull: ["$items.quantity", 1] } },
+              grossSales: {
+                $sum: {
+                  $multiply: [
+                    { $ifNull: ["$items.price", 0] },
+                    { $ifNull: ["$items.quantity", 1] },
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("orders")
+        .aggregate([
+          { $match: { paymentStatus: "Paid", createdAt: { $ne: null } } },
+          { $unwind: "$items" },
+          { $match: itemMatch },
+          {
+            $addFields: {
+              parsedDate: { $toDate: "$createdAt" },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                $dateToString: { format: "%Y-%m", date: "$parsedDate" },
+              },
+              sales: { $sum: { $ifNull: ["$items.quantity", 1] } },
+              grossSales: {
+                $sum: {
+                  $multiply: [
+                    { $ifNull: ["$items.price", 0] },
+                    { $ifNull: ["$items.quantity", 1] },
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+          { $limit: 12 },
+          {
+            $project: {
+              _id: 0,
+              month: "$_id",
+              sales: 1,
+              grossSales: 1,
+              earnings: { $multiply: ["$grossSales", 0.9] },
+            },
+          },
+        ])
+        .toArray(),
+    ])
+
+    const productStats = productStatsAgg[0] ?? {
+      totalProducts: 0,
+      approvedProducts: 0,
+      pendingProducts: 0,
+      rejectedProducts: 0,
+      ratedCount: 0,
+      ratingSum: 0,
+    }
+
+    const averageRating =
+      productStats.ratedCount > 0
+        ? Number((productStats.ratingSum / productStats.ratedCount).toFixed(2))
+        : 0
+
+    const salesStats = salesAgg[0] ?? { totalSales: 0, grossSales: 0 }
+    const estimatedEarnings = Number((salesStats.grossSales * 0.9).toFixed(2))
+
+    return res.json({
+      stats: {
+        totalProducts: productStats.totalProducts,
+        approvedProducts: productStats.approvedProducts,
+        pendingProducts: productStats.pendingProducts,
+        rejectedProducts: productStats.rejectedProducts,
+        totalSales: salesStats.totalSales,
+        grossSales: Number(salesStats.grossSales.toFixed(2)),
+        estimatedEarnings,
+        averageRating,
+      },
+      monthlyStats: monthlyAgg,
+      bestSellingProducts,
+    })
+  } catch (err) {
+    console.error("GET /api/seller/overview error:", err)
+    return res.status(500).json({ error: "Failed to load seller overview" })
+  }
+})
+
+// Become a Seller endpoints (written in index.js)
+app.get("/api/seller-applications/me", verifyToken, async (req, res) => {
+  try {
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const user = await db.collection("user").findOne(userIdFilter)
+    if (!user) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      role: user.role || "Buyer",
+      application: user.sellerApplication || null,
+    })
+  } catch (err) {
+    console.error("GET /api/seller-applications/me error:", err)
+    return res
+      .status(500)
+      .json({ error: "Failed to load seller application status" })
+  }
+})
+
+app.post(
+  "/api/seller-applications",
+  verifyToken,
+  verifyBuyer,
+  async (req, res) => {
+    try {
+      const {
+        storeName,
+        storeDescription,
+        category,
+        portfolioUrl,
+        contactPhone,
+      } = req.body || {}
+
+      const trimmedStoreName =
+        typeof storeName === "string" ? storeName.trim() : ""
+      const trimmedDesc =
+        typeof storeDescription === "string" ? storeDescription.trim() : ""
+      const trimmedCategory =
+        typeof category === "string" ? category.trim() : ""
+      const trimmedPortfolio =
+        typeof portfolioUrl === "string" ? portfolioUrl.trim() : ""
+      const trimmedPhone =
+        typeof contactPhone === "string" ? contactPhone.trim() : ""
+
+      if (trimmedStoreName.length < 3) {
+        return res
+          .status(400)
+          .json({ error: "Store Name must be at least 3 characters." })
+      }
+      if (trimmedDesc.length < 20) {
+        return res
+          .status(400)
+          .json({ error: "Store Description must be at least 20 characters." })
+      }
+      if (!trimmedCategory) {
+        return res
+          .status(400)
+          .json({ error: "Please select a primary asset category." })
+      }
+      if (trimmedPortfolio) {
+        try {
+          const parsed = new URL(trimmedPortfolio)
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return res
+              .status(400)
+              .json({ error: "Portfolio URL must start with http:// or https://." })
+          }
+        } catch {
+          return res.status(400).json({ error: "Invalid Portfolio URL." })
+        }
+      }
+
+      const db = getDB()
+      const userIdFilter = ObjectId.isValid(req.user.id)
+        ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+        : { id: req.user.id }
+
+      const existingUser = await db.collection("user").findOne(userIdFilter)
+      if (!existingUser) {
+        return res.status(404).json({ error: "User not found" })
+      }
+
+      if (existingUser.sellerApplication?.status === "Pending") {
+        return res.status(409).json({
+          error: "You already have a pending seller application under review.",
+        })
+      }
+
+      const application = {
+        storeName: trimmedStoreName,
+        storeDescription: trimmedDesc,
+        category: trimmedCategory,
+        portfolioUrl: trimmedPortfolio || null,
+        contactPhone: trimmedPhone || null,
+        status: "Pending",
+        rejectionReason: null,
+        submittedAt: new Date().toISOString(),
+        reviewedAt: null,
+        reviewedBy: null,
+      }
+
+      await db.collection("user").updateOne(userIdFilter, {
+        $set: {
+          sellerApplication: application,
+          updatedAt: new Date(),
+        },
+      })
+
+      return res.status(201).json({ application })
+    } catch (err) {
+      console.error("POST /api/seller-applications error:", err)
+      return res
+        .status(500)
+        .json({ error: "Failed to submit seller application" })
+    }
+  }
+)
+
+// Admin Seller Applications endpoints (written in index.js)
+app.get("/api/admin/sellers", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+    const applicants = await db
+      .collection("user")
+      .find({ sellerApplication: { $exists: true, $ne: null } })
+      .sort({ "sellerApplication.submittedAt": -1 })
+      .toArray()
+
+    return res.json({
+      applications: applicants.map((u) => ({
+        userId: u.id || u._id.toString(),
+        name: u.name || "",
+        email: u.email || "",
+        image: u.image || null,
+        currentRole: u.role || "Buyer",
+        ...u.sellerApplication,
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/admin/sellers error:", err)
+    return res
+      .status(500)
+      .json({ error: "Failed to load seller applications" })
+  }
+})
+
+app.patch(
+  "/api/admin/sellers/:userId",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { userId } = req.params
+      const { action, rejectionReason } = req.body || {}
+
+      if (action !== "approve" && action !== "reject") {
+        return res
+          .status(400)
+          .json({ error: "Action must be 'approve' or 'reject'." })
+      }
+
+      const trimmedReason =
+        typeof rejectionReason === "string" ? rejectionReason.trim() : ""
+
+      if (action === "reject" && trimmedReason.length < 5) {
+        return res.status(400).json({
+          error: "Please provide a rejection reason (at least 5 characters).",
+        })
+      }
+
+      const db = getDB()
+      const userIdFilter = ObjectId.isValid(userId)
+        ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
+        : { id: userId }
+
+      const targetUser = await db.collection("user").findOne(userIdFilter)
+      if (!targetUser || !targetUser.sellerApplication) {
+        return res
+          .status(404)
+          .json({ error: "Seller application not found" })
+      }
+
+      const now = new Date().toISOString()
+      const updateFields =
+        action === "approve"
+          ? {
+              role: "Seller",
+              "sellerApplication.status": "Approved",
+              "sellerApplication.rejectionReason": null,
+              "sellerApplication.reviewedAt": now,
+              "sellerApplication.reviewedBy": req.user.id,
+              updatedAt: new Date(),
+            }
+          : {
+              "sellerApplication.status": "Rejected",
+              "sellerApplication.rejectionReason": trimmedReason,
+              "sellerApplication.reviewedAt": now,
+              "sellerApplication.reviewedBy": req.user.id,
+              updatedAt: new Date(),
+            }
+
+      const updated = await db
+        .collection("user")
+        .findOneAndUpdate(
+          userIdFilter,
+          { $set: updateFields },
+          { returnDocument: "after" }
+        )
+
+      return res.json({
+        application: {
+          userId: updated.id || updated._id.toString(),
+          name: updated.name || "",
+          email: updated.email || "",
+          image: updated.image || null,
+          currentRole: updated.role || "Buyer",
+          ...updated.sellerApplication,
+        },
+      })
+    } catch (err) {
+      console.error("PATCH /api/admin/sellers/:userId error:", err)
+      return res
+        .status(500)
+        .json({ error: "Failed to process seller application" })
+    }
+  }
+)
 
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
