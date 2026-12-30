@@ -1253,6 +1253,252 @@ app.post("/api/seller/products", verifyToken, verifySeller, async (req, res) => 
   }
 })
 
+// Seller My Products endpoints (written in index.js)
+function formatSellerProduct(p) {
+  return {
+    id: p._id.toString(),
+    name: p.name || "",
+    category: p.category || "",
+    shortDescription: p.shortDescription || "",
+    fullDescription: p.fullDescription || "",
+    thumbnail: p.thumbnail || "",
+    previewImages: Array.isArray(p.previewImages) ? p.previewImages : [],
+    price: Number(p.price ?? 0),
+    discountPrice:
+      p.discountPrice !== null && p.discountPrice !== undefined
+        ? Number(p.discountPrice)
+        : null,
+    tags: Array.isArray(p.tags) ? p.tags : [],
+    fileType: p.fileType || "",
+    fileSize: p.fileSize || "",
+    status: p.status || "Pending",
+    rejectionReason: p.rejectionReason || null,
+    totalSales: Number(p.totalSales ?? 0),
+    averageRating: Number(p.averageRating ?? 0),
+    reviewCount: Number(p.reviewCount ?? 0),
+    createdAt: p.createdAt || null,
+    updatedAt: p.updatedAt || null,
+  }
+}
+
+app.get("/api/seller/products", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const db = getDB()
+    const products = await db
+      .collection("products")
+      .find({ sellerId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    return res.json({
+      products: products.map(formatSellerProduct),
+    })
+  } catch (err) {
+    console.error("GET /api/seller/products error:", err)
+    return res.status(500).json({ error: "Failed to load seller products" })
+  }
+})
+
+app.patch(
+  "/api/seller/products/:productId",
+  verifyToken,
+  verifySeller,
+  async (req, res) => {
+    try {
+      const { productId } = req.params
+      if (!ObjectId.isValid(productId)) {
+        return res.status(400).json({ error: "Invalid product ID" })
+      }
+
+      const db = getDB()
+      const existing = await db.collection("products").findOne({
+        _id: new ObjectId(productId),
+        sellerId: req.user.id,
+      })
+
+      if (!existing) {
+        return res.status(404).json({ error: "Product not found" })
+      }
+
+      // Support archiving directly
+      if (req.body?.action === "archive") {
+        const archived = await db.collection("products").findOneAndUpdate(
+          { _id: new ObjectId(productId), sellerId: req.user.id },
+          {
+            $set: {
+              status: "Archived",
+              updatedAt: new Date().toISOString(),
+            },
+          },
+          { returnDocument: "after" }
+        )
+        return res.json({ product: formatSellerProduct(archived) })
+      }
+
+      const {
+        name,
+        category,
+        shortDescription,
+        fullDescription,
+        thumbnail,
+        price,
+        discountPrice,
+        tags,
+      } = req.body || {}
+
+      const trimmedName = typeof name === "string" ? name.trim() : ""
+      const trimmedCategory =
+        typeof category === "string" ? category.trim() : ""
+      const trimmedShort =
+        typeof shortDescription === "string" ? shortDescription.trim() : ""
+      const trimmedFull =
+        typeof fullDescription === "string" ? fullDescription.trim() : ""
+      const trimmedThumb =
+        typeof thumbnail === "string" ? thumbnail.trim() : ""
+
+      if (trimmedName.length < 3) {
+        return res
+          .status(400)
+          .json({ error: "Product Name must be at least 3 characters." })
+      }
+      if (!trimmedCategory) {
+        return res.status(400).json({ error: "Category is required." })
+      }
+      if (trimmedShort.length < 10) {
+        return res
+          .status(400)
+          .json({ error: "Short Description must be at least 10 characters." })
+      }
+      if (trimmedFull.length < 30) {
+        return res
+          .status(400)
+          .json({ error: "Full Description must be at least 30 characters." })
+      }
+      if (!trimmedThumb) {
+        return res.status(400).json({ error: "Thumbnail Image is required." })
+      }
+
+      const numericPrice = Number(price)
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res
+          .status(400)
+          .json({ error: "Regular Price must be greater than 0." })
+      }
+
+      let numericDiscount = null
+      if (
+        discountPrice !== undefined &&
+        discountPrice !== null &&
+        discountPrice !== ""
+      ) {
+        numericDiscount = Number(discountPrice)
+        if (
+          !Number.isFinite(numericDiscount) ||
+          numericDiscount < 0 ||
+          numericDiscount >= numericPrice
+        ) {
+          return res.status(400).json({
+            error:
+              "Discount Price must be 0 or higher and less than Regular Price.",
+          })
+        }
+      }
+
+      const normalizedTags = Array.isArray(tags)
+        ? tags
+            .map((t) => (typeof t === "string" ? t.trim() : ""))
+            .filter(Boolean)
+        : typeof tags === "string"
+          ? tags
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : []
+
+      const activeCategory = await db
+        .collection("categories")
+        .findOne({ name: trimmedCategory, isActive: true })
+
+      if (!activeCategory) {
+        return res
+          .status(400)
+          .json({ error: "Selected category is not an active category." })
+      }
+
+      // Updating important product info returns status to Pending for re-approval
+      const importantChanged =
+        trimmedName !== existing.name ||
+        activeCategory.name !== existing.category ||
+        trimmedShort !== existing.shortDescription ||
+        trimmedFull !== existing.fullDescription ||
+        trimmedThumb !== existing.thumbnail ||
+        Number(numericPrice.toFixed(2)) !== Number(existing.price)
+
+      const nextStatus = importantChanged ? "Pending" : existing.status
+      const nextRejectionReason = importantChanged
+        ? null
+        : existing.rejectionReason
+
+      const updated = await db.collection("products").findOneAndUpdate(
+        { _id: new ObjectId(productId), sellerId: req.user.id },
+        {
+          $set: {
+            name: trimmedName,
+            category: activeCategory.name,
+            shortDescription: trimmedShort,
+            fullDescription: trimmedFull,
+            thumbnail: trimmedThumb,
+            price: Number(numericPrice.toFixed(2)),
+            discountPrice:
+              numericDiscount !== null
+                ? Number(numericDiscount.toFixed(2))
+                : null,
+            tags: normalizedTags,
+            status: nextStatus,
+            rejectionReason: nextRejectionReason,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        { returnDocument: "after" }
+      )
+
+      return res.json({ product: formatSellerProduct(updated) })
+    } catch (err) {
+      console.error("PATCH /api/seller/products/:productId error:", err)
+      return res.status(500).json({ error: "Failed to update product" })
+    }
+  }
+)
+
+app.delete(
+  "/api/seller/products/:productId",
+  verifyToken,
+  verifySeller,
+  async (req, res) => {
+    try {
+      const { productId } = req.params
+      if (!ObjectId.isValid(productId)) {
+        return res.status(400).json({ error: "Invalid product ID" })
+      }
+
+      const db = getDB()
+      const deleted = await db.collection("products").findOneAndDelete({
+        _id: new ObjectId(productId),
+        sellerId: req.user.id,
+      })
+
+      if (!deleted) {
+        return res.status(404).json({ error: "Product not found" })
+      }
+
+      return res.json({ deletedId: productId })
+    } catch (err) {
+      console.error("DELETE /api/seller/products/:productId error:", err)
+      return res.status(500).json({ error: "Failed to delete product" })
+    }
+  }
+)
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
