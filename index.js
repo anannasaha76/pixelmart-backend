@@ -2109,6 +2109,132 @@ app.get("/api/admin/overview", verifyToken, verifyAdmin, async (req, res) => {
   }
 })
 
+// Admin User Management endpoints (written in index.js)
+const ALLOWED_ROLES = new Set(["Admin", "Seller", "Buyer"])
+
+function formatAdminUser(u) {
+  return {
+    id: u.id || u._id.toString(),
+    name: u.name || "Unnamed User",
+    email: u.email || "",
+    image: u.image || null,
+    phone: u.phone || "",
+    bio: u.bio || "",
+    role: u.role || "Buyer",
+    status: u.status || "Active",
+    createdAt: u.createdAt || null,
+  }
+}
+
+app.get("/api/admin/users", verifyToken, verifyAdmin, async (_req, res) => {
+  try {
+    const db = getDB()
+    const users = await db
+      .collection("user")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray()
+
+    return res.json({
+      users: users.map(formatAdminUser),
+    })
+  } catch (err) {
+    console.error("GET /api/admin/users error:", err)
+    return res.status(500).json({ error: "Failed to load users" })
+  }
+})
+
+app.patch(
+  "/api/admin/users/:userId",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { userId } = req.params
+      const { role, status } = req.body || {}
+
+      if (role === undefined && status === undefined) {
+        return res
+          .status(400)
+          .json({ error: "Provide either a role or status update." })
+      }
+
+      if (role !== undefined && !ALLOWED_ROLES.has(role)) {
+        return res
+          .status(400)
+          .json({ error: "Role must be Admin, Seller, or Buyer." })
+      }
+
+      if (status !== undefined && status !== "Active" && status !== "Blocked") {
+        return res
+          .status(400)
+          .json({ error: "Status must be Active or Blocked." })
+      }
+
+      const db = getDB()
+      const userIdFilter = ObjectId.isValid(userId)
+        ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
+        : { id: userId }
+
+      const targetUser = await db.collection("user").findOne(userIdFilter)
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" })
+      }
+
+      const isCurrentlyActiveAdmin =
+        String(targetUser.role || "").toLowerCase() === "admin" &&
+        (targetUser.status || "Active") === "Active"
+
+      const wouldDemoteAdmin =
+        isCurrentlyActiveAdmin && role !== undefined && role !== "Admin"
+      const wouldBlockAdmin =
+        isCurrentlyActiveAdmin && status === "Blocked"
+
+      if (wouldDemoteAdmin || wouldBlockAdmin) {
+        const activeAdminsCount = await db.collection("user").countDocuments({
+          role: { $regex: /^admin$/i },
+          $or: [{ status: "Active" }, { status: { $exists: false } }],
+        })
+
+        if (activeAdminsCount <= 1) {
+          return res.status(400).json({
+            error:
+              "Cannot demote or block the only active Admin account on the platform.",
+          })
+        }
+      }
+
+      const updateFields = { updatedAt: new Date() }
+      if (role !== undefined) updateFields.role = role
+      if (status !== undefined) updateFields.status = status
+
+      const updated = await db
+        .collection("user")
+        .findOneAndUpdate(
+          userIdFilter,
+          { $set: updateFields },
+          { returnDocument: "after" }
+        )
+
+      // When blocking a user, immediately revoke all active Better Auth sessions
+      if (status === "Blocked") {
+        const sessionUserIds = [
+          targetUser._id.toString(),
+          targetUser.id,
+        ].filter(Boolean)
+        await db.collection("session").deleteMany({
+          userId: { $in: sessionUserIds },
+        })
+      }
+
+      return res.json({ user: formatAdminUser(updated) })
+    } catch (err) {
+      console.error("PATCH /api/admin/users/:userId error:", err)
+      return res.status(500).json({ error: "Failed to update user" })
+    }
+  }
+)
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
