@@ -388,6 +388,104 @@ app.delete(
   }
 )
 
+// Buyer Profile endpoints (written in index.js)
+app.get("/api/buyer/profile", verifyToken, verifyBuyer, async (req, res) => {
+  try {
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const user = await db.collection("user").findOne(userIdFilter)
+    if (!user) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: user.id || user._id.toString(),
+        name: user.name || "",
+        email: user.email || "",
+        image: user.image || "",
+        phone: user.phone || "",
+        bio: user.bio || "",
+        role: user.role || "Buyer",
+        status: user.status || "Active",
+      },
+    })
+  } catch (err) {
+    console.error("GET /api/buyer/profile error:", err)
+    return res.status(500).json({ error: "Failed to load profile" })
+  }
+})
+
+app.patch("/api/buyer/profile", verifyToken, verifyBuyer, async (req, res) => {
+  try {
+    // Only permit name, image, phone, bio; never allow role/status/email edits
+    const { name, image, phone, bio } = req.body || {}
+    const trimmedName = typeof name === "string" ? name.trim() : ""
+    const trimmedImage = typeof image === "string" ? image.trim() : ""
+    const trimmedPhone = typeof phone === "string" ? phone.trim() : ""
+    const trimmedBio = typeof bio === "string" ? bio.trim() : ""
+
+    if (trimmedName.length < 2) {
+      return res
+        .status(400)
+        .json({ error: "Name must be at least 2 characters." })
+    }
+
+    if (trimmedImage) {
+      try {
+        const parsed = new URL(trimmedImage)
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return res.status(400).json({ error: "Invalid profile image URL." })
+        }
+      } catch {
+        return res.status(400).json({ error: "Invalid profile image URL." })
+      }
+    }
+
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const updated = await db.collection("user").findOneAndUpdate(
+      userIdFilter,
+      {
+        $set: {
+          name: trimmedName,
+          image: trimmedImage || null,
+          phone: trimmedPhone,
+          bio: trimmedBio,
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" }
+    )
+
+    if (!updated) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: updated.id || updated._id.toString(),
+        name: updated.name || "",
+        email: updated.email || "",
+        image: updated.image || "",
+        phone: updated.phone || "",
+        bio: updated.bio || "",
+        role: updated.role || "Buyer",
+        status: updated.status || "Active",
+      },
+    })
+  } catch (err) {
+    console.error("PATCH /api/buyer/profile error:", err)
+    return res.status(500).json({ error: "Failed to update profile" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
