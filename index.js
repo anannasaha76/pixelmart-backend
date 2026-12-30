@@ -2474,6 +2474,99 @@ app.get("/api/admin/orders", verifyToken, verifyAdmin, async (req, res) => {
   }
 })
 
+// Admin Payment Management endpoint (safe audit fields only; written in index.js)
+app.get("/api/admin/payments", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const db = getDB()
+    const { search, status } = req.query
+
+    const orders = await db
+      .collection("orders")
+      .find({})
+      .sort({ paidAt: -1, createdAt: -1 })
+      .toArray()
+
+    const buyerIds = Array.from(
+      new Set(orders.map((o) => o.buyerId).filter(Boolean))
+    )
+    const buyerObjectIds = buyerIds
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id))
+
+    const users =
+      buyerIds.length > 0
+        ? await db
+            .collection("user")
+            .find(
+              {
+                $or: [
+                  { id: { $in: buyerIds } },
+                  ...(buyerObjectIds.length > 0
+                    ? [{ _id: { $in: buyerObjectIds } }]
+                    : []),
+                ],
+              },
+              { projection: { name: 1, email: 1, id: 1 } }
+            )
+            .toArray()
+        : []
+
+    const userMap = new Map()
+    for (const u of users) {
+      if (u.id) userMap.set(u.id, u)
+      userMap.set(u._id.toString(), u)
+    }
+
+    // Never expose sensitive fields like card numbers, CVV, or payment secrets
+    let payments = orders.map((order) => {
+      const buyer = userMap.get(order.buyerId)
+      return {
+        id: order._id.toString(),
+        transactionId: order.transactionId || "—",
+        orderId: order._id.toString(),
+        orderNumber: order.orderNumber || order._id.toString(),
+        buyerName: order.buyerName || buyer?.name || "Buyer",
+        buyerEmail: order.buyerEmail || buyer?.email || "—",
+        paymentGateway: order.paymentGateway || "Stripe",
+        amount: Number(order.totalAmount ?? 0),
+        currency: order.currency || "USD",
+        paymentStatus: order.paymentStatus || "Pending",
+        validationDate: order.paidAt || order.validatedAt || null,
+        createdAt: order.createdAt || null,
+        gatewayReference:
+          order.gatewayReference || order.stripeSessionId || null,
+        validationSummary:
+          order.paymentStatus === "Paid"
+            ? "Verified via server-side payment gateway confirmation"
+            : order.paymentStatus === "Failed"
+              ? "Gateway reported a failed transaction"
+              : order.paymentStatus === "Cancelled"
+                ? "Transaction cancelled before completion"
+                : "Awaiting gateway confirmation",
+      }
+    })
+
+    if (typeof status === "string" && status.trim() !== "" && status !== "All") {
+      const target = status.trim().toLowerCase()
+      payments = payments.filter(
+        (p) => p.paymentStatus.toLowerCase() === target
+      )
+    }
+
+    if (typeof search === "string" && search.trim() !== "") {
+      const q = search.trim().toLowerCase()
+      payments = payments.filter((p) =>
+        p.transactionId.toLowerCase().includes(q)
+      )
+    }
+
+    return res.json({ payments })
+  } catch (err) {
+    console.error("GET /api/admin/payments error:", err)
+    return res.status(500).json({ error: "Failed to load payments" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
