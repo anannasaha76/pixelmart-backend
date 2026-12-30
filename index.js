@@ -1744,6 +1744,168 @@ app.get("/api/seller/reviews", verifyToken, verifySeller, async (req, res) => {
   }
 })
 
+// Seller Profile endpoints (written in index.js)
+app.get("/api/seller/profile", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const [user, approvedProducts] = await Promise.all([
+      db.collection("user").findOne(userIdFilter),
+      db
+        .collection("products")
+        .find({ sellerId: req.user.id, status: "Approved" })
+        .sort({ totalSales: -1, createdAt: -1 })
+        .toArray(),
+    ])
+
+    if (!user) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: user.id || user._id.toString(),
+        name: user.name || "",
+        email: user.email || "",
+        image: user.image || "",
+        phone: user.phone || user.sellerApplication?.contactPhone || "",
+        bio: user.bio || "",
+        storeName: user.sellerApplication?.storeName || "",
+        storeDescription: user.sellerApplication?.storeDescription || "",
+        website: user.website || user.sellerApplication?.portfolioUrl || "",
+        role: user.role || "Seller",
+        status: user.status || "Active",
+      },
+      approvedProducts: approvedProducts.map((p) => ({
+        id: p._id.toString(),
+        name: p.name || "Untitled Product",
+        category: p.category || "",
+        thumbnail: p.thumbnail || null,
+        price: Number(p.price ?? 0),
+        discountPrice:
+          p.discountPrice !== null && p.discountPrice !== undefined
+            ? Number(p.discountPrice)
+            : null,
+        totalSales: Number(p.totalSales ?? 0),
+        averageRating: Number(p.averageRating ?? 0),
+        fileType: p.fileType || "",
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/seller/profile error:", err)
+    return res.status(500).json({ error: "Failed to load seller profile" })
+  }
+})
+
+app.patch("/api/seller/profile", verifyToken, verifySeller, async (req, res) => {
+  try {
+    // Only permit profile fields, image, bio, contact info, and store details; never role/status/email
+    const { name, image, phone, bio, storeName, storeDescription, website } =
+      req.body || {}
+
+    const trimmedName = typeof name === "string" ? name.trim() : ""
+    const trimmedImage = typeof image === "string" ? image.trim() : ""
+    const trimmedPhone = typeof phone === "string" ? phone.trim() : ""
+    const trimmedBio = typeof bio === "string" ? bio.trim() : ""
+    const trimmedStoreName =
+      typeof storeName === "string" ? storeName.trim() : ""
+    const trimmedStoreDesc =
+      typeof storeDescription === "string" ? storeDescription.trim() : ""
+    const trimmedWebsite = typeof website === "string" ? website.trim() : ""
+
+    if (trimmedName.length < 2) {
+      return res
+        .status(400)
+        .json({ error: "Name must be at least 2 characters." })
+    }
+
+    if (trimmedImage) {
+      try {
+        const parsed = new URL(trimmedImage)
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return res.status(400).json({ error: "Invalid profile image URL." })
+        }
+      } catch {
+        return res.status(400).json({ error: "Invalid profile image URL." })
+      }
+    }
+
+    if (trimmedWebsite) {
+      try {
+        const parsed = new URL(trimmedWebsite)
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return res
+            .status(400)
+            .json({ error: "Website URL must start with http:// or https://." })
+        }
+      } catch {
+        return res.status(400).json({ error: "Invalid website URL." })
+      }
+    }
+
+    const db = getDB()
+    const userIdFilter = ObjectId.isValid(req.user.id)
+      ? { $or: [{ _id: new ObjectId(req.user.id) }, { id: req.user.id }] }
+      : { id: req.user.id }
+
+    const updateFields = {
+      name: trimmedName,
+      image: trimmedImage || null,
+      phone: trimmedPhone,
+      bio: trimmedBio,
+      website: trimmedWebsite || null,
+      updatedAt: new Date(),
+    }
+
+    if (trimmedStoreName) {
+      updateFields["sellerApplication.storeName"] = trimmedStoreName
+    }
+    if (trimmedStoreDesc) {
+      updateFields["sellerApplication.storeDescription"] = trimmedStoreDesc
+    }
+    if (trimmedPhone) {
+      updateFields["sellerApplication.contactPhone"] = trimmedPhone
+    }
+    if (trimmedWebsite) {
+      updateFields["sellerApplication.portfolioUrl"] = trimmedWebsite
+    }
+
+    const updated = await db
+      .collection("user")
+      .findOneAndUpdate(
+        userIdFilter,
+        { $set: updateFields },
+        { returnDocument: "after" }
+      )
+
+    if (!updated) {
+      return res.status(404).json({ error: "User not found" })
+    }
+
+    return res.json({
+      profile: {
+        id: updated.id || updated._id.toString(),
+        name: updated.name || "",
+        email: updated.email || "",
+        image: updated.image || "",
+        phone: updated.phone || updated.sellerApplication?.contactPhone || "",
+        bio: updated.bio || "",
+        storeName: updated.sellerApplication?.storeName || "",
+        storeDescription: updated.sellerApplication?.storeDescription || "",
+        website: updated.website || updated.sellerApplication?.portfolioUrl || "",
+        role: updated.role || "Seller",
+        status: updated.status || "Active",
+      },
+    })
+  } catch (err) {
+    console.error("PATCH /api/seller/profile error:", err)
+    return res.status(500).json({ error: "Failed to update seller profile" })
+  }
+})
+
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
 })
