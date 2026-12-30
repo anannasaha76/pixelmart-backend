@@ -5,6 +5,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import multer from "multer"
+import Stripe from "stripe"
 import { ObjectId } from "mongodb"
 import "dotenv/config"
 
@@ -3062,6 +3063,425 @@ app.get(
     } catch (err) {
       console.error("GET /api/products/:productId/review-status error:", err)
       return res.status(500).json({ error: "Failed to check review status" })
+    }
+  }
+)
+
+// Public Home Page aggregation endpoint (written in index.js)
+app.get("/api/home", async (_req, res) => {
+  try {
+    const db = getDB()
+
+    const productProjection = {
+      _id: 0,
+      id: { $toString: "$_id" },
+      name: { $ifNull: ["$name", "Untitled Product"] },
+      category: { $ifNull: ["$category", "Uncategorized"] },
+      shortDescription: { $ifNull: ["$shortDescription", ""] },
+      thumbnail: { $ifNull: ["$thumbnail", null] },
+      price: { $ifNull: ["$price", 0] },
+      discountPrice: { $ifNull: ["$discountPrice", null] },
+      sellerId: { $ifNull: ["$sellerId", ""] },
+      sellerName: { $ifNull: ["$sellerName", "PixelMart Creator"] },
+      averageRating: { $ifNull: ["$averageRating", 0] },
+      reviewCount: { $ifNull: ["$reviewCount", 0] },
+      totalSales: { $ifNull: ["$totalSales", 0] },
+      fileType: { $ifNull: ["$fileType", "ZIP"] },
+      fileSize: { $ifNull: ["$fileSize", "—"] },
+    }
+
+    const [
+      featuredProducts,
+      trendingProducts,
+      recentlyAddedProducts,
+      sellerProductCounts,
+      sellers,
+      customerReviews,
+    ] = await Promise.all([
+      db
+        .collection("products")
+        .aggregate([
+          { $match: { status: "Approved" } },
+          { $sort: { averageRating: -1, totalSales: -1, createdAt: -1 } },
+          { $limit: 6 },
+          { $project: productProjection },
+        ])
+        .toArray(),
+
+      db
+        .collection("products")
+        .aggregate([
+          { $match: { status: "Approved" } },
+          { $sort: { totalSales: -1, averageRating: -1, createdAt: -1 } },
+          { $limit: 3 },
+          { $project: productProjection },
+        ])
+        .toArray(),
+
+      db
+        .collection("products")
+        .aggregate([
+          { $match: { status: "Approved" } },
+          { $sort: { createdAt: -1 } },
+          { $limit: 3 },
+          { $project: productProjection },
+        ])
+        .toArray(),
+
+      db
+        .collection("products")
+        .aggregate([
+          { $match: { status: "Approved" } },
+          {
+            $group: {
+              _id: "$sellerId",
+              publishedCount: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+
+      db
+        .collection("user")
+        .find(
+          {
+            role: { $regex: /^seller$/i },
+            $or: [{ status: "Active" }, { status: { $exists: false } }],
+          },
+          {
+            projection: {
+              id: 1,
+              name: 1,
+              image: 1,
+              sellerApplication: 1,
+            },
+          }
+        )
+        .limit(8)
+        .toArray(),
+
+      db
+        .collection("reviews")
+        .find({ status: { $ne: "Removed" } })
+        .sort({ rating: -1, createdAt: -1 })
+        .limit(6)
+        .toArray(),
+    ])
+
+    const countMap = new Map()
+    for (const row of sellerProductCounts) {
+      if (row._id) countMap.set(row._id, row.publishedCount)
+    }
+
+    const featuredCreators = sellers
+      .map((s) => {
+        const sellerId = s.id || s._id.toString()
+        const publishedCount =
+          countMap.get(sellerId) ?? countMap.get(s._id.toString()) ?? 0
+        return {
+          id: sellerId,
+          displayName: s.sellerApplication?.storeName || s.name || "Creator",
+          name: s.name || "Creator",
+          image: s.image || null,
+          category: s.sellerApplication?.category || "Digital Assets",
+          publishedCount,
+        }
+      })
+      .sort((a, b) => b.publishedCount - a.publishedCount)
+      .slice(0, 4)
+
+    return res.json({
+      featuredProducts,
+      trendingProducts,
+      recentlyAddedProducts,
+      featuredCreators,
+      customerReviews: customerReviews.map((r) => ({
+        id: r._id.toString(),
+        productId: r.productId || "",
+        productName: r.productName || "Digital Product",
+        reviewerName: r.buyerName || "Verified Buyer",
+        reviewerImage: r.buyerImage || null,
+        rating: Number(r.rating ?? 5),
+        comment: r.comment || "",
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/home error:", err)
+    return res.status(500).json({ error: "Failed to load home page data" })
+  }
+})
+
+// Stripe Payment Integration (initiated & verified on Express backend; written in index.js)
+function getStripeClient() {
+  const secretKey = process.env.STRIPE_SECRET_KEY
+  if (!secretKey) return null
+  return new Stripe(secretKey)
+}
+
+app.post(
+  "/api/payments/stripe/create-checkout-session",
+  verifyToken,
+  verifyBuyer,
+  async (req, res) => {
+    try {
+      const stripe = getStripeClient()
+      if (!stripe) {
+        return res.status(503).json({
+          error:
+            "Stripe is not configured on the backend. Add STRIPE_SECRET_KEY to pixelmart-backend/.env.",
+        })
+      }
+
+      const { productIds } = req.body || {}
+      if (!Array.isArray(productIds) || productIds.length === 0) {
+        return res
+          .status(400)
+          .json({ error: "Your cart is empty. Add at least one product." })
+      }
+
+      const uniqueIds = Array.from(
+        new Set(
+          productIds.filter(
+            (id) => typeof id === "string" && ObjectId.isValid(id)
+          )
+        )
+      )
+
+      if (uniqueIds.length === 0) {
+        return res.status(400).json({ error: "No valid product IDs provided." })
+      }
+
+      const db = getDB()
+      const products = await db
+        .collection("products")
+        .find({
+          _id: { $in: uniqueIds.map((id) => new ObjectId(id)) },
+          status: "Approved",
+        })
+        .toArray()
+
+      if (products.length === 0) {
+        return res
+          .status(404)
+          .json({ error: "No approved products found for checkout." })
+      }
+
+      // Compute all prices strictly on the backend from MongoDB records
+      let subtotal = 0
+      let discount = 0
+
+      const orderItems = products.map((p) => {
+        const regularPrice = Number(p.price ?? 0)
+        const hasDiscount =
+          p.discountPrice !== null &&
+          p.discountPrice !== undefined &&
+          Number(p.discountPrice) < regularPrice
+        const effectivePrice = hasDiscount
+          ? Number(p.discountPrice)
+          : regularPrice
+
+        subtotal += regularPrice
+        if (hasDiscount) {
+          discount += regularPrice - effectivePrice
+        }
+
+        return {
+          productId: p._id.toString(),
+          sellerId: p.sellerId || "",
+          name: p.name || "Digital Product",
+          thumbnail: p.thumbnail || null,
+          price: Number(effectivePrice.toFixed(2)),
+          originalPrice: Number(regularPrice.toFixed(2)),
+          quantity: 1,
+          fileType: p.fileType || "ZIP",
+          fileSize: p.fileSize || "—",
+        }
+      })
+
+      const totalAmount = Number(Math.max(0, subtotal - discount).toFixed(2))
+      const orderNumber = `PM-${Date.now()}-${crypto
+        .randomBytes(2)
+        .toString("hex")
+        .toUpperCase()}`
+      const now = new Date().toISOString()
+
+      const orderDoc = {
+        orderNumber,
+        buyerId: req.user.id,
+        buyerName: req.user.name,
+        buyerEmail: req.user.email,
+        items: orderItems,
+        subtotal: Number(subtotal.toFixed(2)),
+        discount: Number(discount.toFixed(2)),
+        totalAmount,
+        currency: "USD",
+        paymentGateway: "Stripe",
+        paymentStatus: "Pending",
+        orderStatus: "Processing",
+        transactionId: null,
+        stripeSessionId: null,
+        createdAt: now,
+        paidAt: null,
+      }
+
+      const insertResult = await db.collection("orders").insertOne(orderDoc)
+      const orderId = insertResult.insertedId.toString()
+
+      const frontendBaseUrl = (
+        process.env.FRONTEND_URL || "http://localhost:3000"
+      )
+        .split(",")[0]
+        .trim()
+
+      const lineItems = orderItems.map((item) => ({
+        price_data: {
+          currency: "usd",
+          product_data: {
+            name: item.name,
+            ...(item.thumbnail ? { images: [item.thumbnail] } : {}),
+          },
+          unit_amount: Math.max(50, Math.round(item.price * 100)),
+        },
+        quantity: 1,
+      }))
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        customer_email: req.user.email,
+        line_items: lineItems,
+        metadata: {
+          orderId,
+          orderNumber,
+          buyerId: req.user.id,
+        },
+        success_url: `${frontendBaseUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${frontendBaseUrl}/payment/cancelled?order_id=${orderId}`,
+      })
+
+      await db.collection("orders").updateOne(
+        { _id: insertResult.insertedId },
+        {
+          $set: {
+            stripeSessionId: session.id,
+            gatewayReference: session.id,
+          },
+        }
+      )
+
+      return res.status(201).json({
+        url: session.url,
+        sessionId: session.id,
+        orderId,
+      })
+    } catch (err) {
+      console.error("POST /api/payments/stripe/create-checkout-session error:", err)
+      return res
+        .status(500)
+        .json({ error: "Failed to initiate Stripe checkout session" })
+    }
+  }
+)
+
+app.post(
+  "/api/payments/stripe/verify",
+  verifyToken,
+  verifyBuyer,
+  async (req, res) => {
+    try {
+      const stripe = getStripeClient()
+      if (!stripe) {
+        return res.status(503).json({
+          error: "Stripe is not configured on the backend.",
+        })
+      }
+
+      const { sessionId } = req.body || {}
+      if (!sessionId || typeof sessionId !== "string") {
+        return res.status(400).json({ error: "Missing Stripe sessionId." })
+      }
+
+      const session = await stripe.checkout.sessions.retrieve(sessionId)
+      const orderId = session.metadata?.orderId
+
+      const db = getDB()
+      const orderFilter =
+        orderId && ObjectId.isValid(orderId)
+          ? { _id: new ObjectId(orderId), buyerId: req.user.id }
+          : { stripeSessionId: sessionId, buyerId: req.user.id }
+
+      const order = await db.collection("orders").findOne(orderFilter)
+      if (!order) {
+        return res.status(404).json({ error: "Order not found." })
+      }
+
+      if (session.payment_status !== "paid") {
+        await db.collection("orders").updateOne(
+          { _id: order._id, paymentStatus: { $ne: "Paid" } },
+          {
+            $set: {
+              paymentStatus: "Failed",
+              orderStatus: "Cancelled",
+            },
+          }
+        )
+        return res.status(400).json({
+          verified: false,
+          error: "Payment was not completed.",
+        })
+      }
+
+      const alreadyPaid = order.paymentStatus === "Paid"
+      const transactionId =
+        typeof session.payment_intent === "string"
+          ? session.payment_intent
+          : session.id
+      const paidAt = new Date().toISOString()
+
+      if (!alreadyPaid) {
+        await db.collection("orders").updateOne(
+          { _id: order._id },
+          {
+            $set: {
+              paymentStatus: "Paid",
+              orderStatus: "Completed",
+              transactionId,
+              gatewayReference: session.id,
+              paidAt,
+              validatedAt: paidAt,
+            },
+          }
+        )
+
+        // Increment totalSales for each purchased product once
+        const items = Array.isArray(order.items) ? order.items : []
+        await Promise.all(
+          items
+            .filter((item) => item.productId && ObjectId.isValid(item.productId))
+            .map((item) =>
+              db.collection("products").updateOne(
+                { _id: new ObjectId(item.productId) },
+                { $inc: { totalSales: Number(item.quantity || 1) } }
+              )
+            )
+        )
+      }
+
+      return res.json({
+        verified: true,
+        order: {
+          id: order._id.toString(),
+          orderNumber: order.orderNumber || order._id.toString(),
+          transactionId: order.transactionId || transactionId,
+          totalAmount: Number(order.totalAmount ?? 0),
+          paymentStatus: "Paid",
+          paidAt: order.paidAt || paidAt,
+        },
+      })
+    } catch (err) {
+      console.error("POST /api/payments/stripe/verify error:", err)
+      return res
+        .status(500)
+        .json({ error: "Failed to verify Stripe payment." })
     }
   }
 )
