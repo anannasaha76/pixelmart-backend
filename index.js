@@ -1,5 +1,10 @@
 import express from "express"
 import cors from "cors"
+import crypto from "node:crypto"
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import multer from "multer"
 import { ObjectId } from "mongodb"
 import "dotenv/config"
 
@@ -30,6 +35,96 @@ app.use(
 app.use(express.json())
 
 await connectToMongoDB()
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const PRIVATE_UPLOADS_DIR = path.join(__dirname, "private_uploads")
+fs.mkdirSync(PRIVATE_UPLOADS_DIR, { recursive: true })
+
+const PERMITTED_FILE_TYPES = new Set([
+  "ZIP",
+  "RAR",
+  "7Z",
+  "PDF",
+  "FIG",
+  "PSD",
+  "AI",
+  "SKETCH",
+  "PPTX",
+  "DOCX",
+  "XLSX",
+  "MP4",
+  "SVG",
+  "PNG",
+])
+
+const MAX_PRODUCT_FILE_BYTES = 100 * 1024 * 1024 // 100 MB
+
+const DEFAULT_CATEGORIES = [
+  { name: "Website Templates", slug: "website-templates", isActive: true },
+  { name: "UI Kits", slug: "ui-kits", isActive: true },
+  { name: "Source Code Packages", slug: "source-code-packages", isActive: true },
+  {
+    name: "Graphics & Illustrations",
+    slug: "graphics-illustrations",
+    isActive: true,
+  },
+  { name: "E-Books & Guides", slug: "ebooks-guides", isActive: true },
+  {
+    name: "Presentation Templates",
+    slug: "presentation-templates",
+    isActive: true,
+  },
+  { name: "3D & Motion Assets", slug: "3d-motion-assets", isActive: true },
+]
+
+async function ensureDefaultCategories() {
+  const db = getDB()
+  const count = await db.collection("categories").countDocuments()
+  if (count === 0) {
+    await db.collection("categories").insertMany(
+      DEFAULT_CATEGORIES.map((c) => ({
+        ...c,
+        createdAt: new Date().toISOString(),
+      }))
+    )
+  }
+}
+
+await ensureDefaultCategories()
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const privateProductStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, PRIVATE_UPLOADS_DIR)
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase()
+    const safeKey = `${crypto.randomUUID()}${ext}`
+    cb(null, safeKey)
+  },
+})
+
+const uploadPrivateProductFile = multer({
+  storage: privateProductStorage,
+  limits: { fileSize: MAX_PRODUCT_FILE_BYTES },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).replace(".", "").toUpperCase()
+    if (!PERMITTED_FILE_TYPES.has(ext)) {
+      return cb(
+        new Error(
+          `Unsupported file type ".${ext}". Allowed: ${Array.from(PERMITTED_FILE_TYPES).join(", ")}`
+        )
+      )
+    }
+    cb(null, true)
+  },
+})
 
 app.get("/", (req, res) => {
   res.json({ status: "ok", service: "PixelMart API" })
@@ -916,6 +1011,247 @@ app.patch(
     }
   }
 )
+
+// Active Categories endpoint (written in index.js)
+app.get("/api/categories/active", async (_req, res) => {
+  try {
+    const db = getDB()
+    const categories = await db
+      .collection("categories")
+      .find({ isActive: true })
+      .sort({ name: 1 })
+      .toArray()
+
+    return res.json({
+      categories: categories.map((cat) => ({
+        id: cat._id.toString(),
+        name: cat.name,
+        slug: cat.slug,
+      })),
+    })
+  } catch (err) {
+    console.error("GET /api/categories/active error:", err)
+    return res.status(500).json({ error: "Failed to load active categories" })
+  }
+})
+
+// Seller Private Product File Upload endpoint (written in index.js)
+app.post(
+  "/api/seller/products/upload",
+  verifyToken,
+  verifySeller,
+  (req, res) => {
+    uploadPrivateProductFile.single("file")(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          error: err.message || "Failed to upload digital product file.",
+        })
+      }
+      if (!req.file) {
+        return res
+          .status(400)
+          .json({ error: "Please attach a digital product file." })
+      }
+
+      const ext = path
+        .extname(req.file.originalname)
+        .replace(".", "")
+        .toUpperCase()
+
+      return res.status(201).json({
+        storageKey: req.file.filename,
+        originalFileName: req.file.originalname,
+        fileType: ext,
+        fileSize: formatFileSize(req.file.size),
+        sizeBytes: req.file.size,
+      })
+    })
+  }
+)
+
+// Seller Add Product endpoint (written in index.js)
+app.post("/api/seller/products", verifyToken, verifySeller, async (req, res) => {
+  try {
+    const {
+      name,
+      category,
+      shortDescription,
+      fullDescription,
+      thumbnail,
+      previewImages,
+      storageKey,
+      price,
+      discountPrice,
+      tags,
+      fileType,
+      fileSize,
+    } = req.body || {}
+
+    const trimmedName = typeof name === "string" ? name.trim() : ""
+    const trimmedCategory = typeof category === "string" ? category.trim() : ""
+    const trimmedShort =
+      typeof shortDescription === "string" ? shortDescription.trim() : ""
+    const trimmedFull =
+      typeof fullDescription === "string" ? fullDescription.trim() : ""
+    const trimmedThumb = typeof thumbnail === "string" ? thumbnail.trim() : ""
+    const trimmedStorageKey =
+      typeof storageKey === "string" ? storageKey.trim() : ""
+    const normalizedFileType =
+      typeof fileType === "string" ? fileType.trim().toUpperCase() : ""
+    const trimmedFileSize =
+      typeof fileSize === "string" ? fileSize.trim() : ""
+
+    if (trimmedName.length < 3) {
+      return res
+        .status(400)
+        .json({ error: "Product Name must be at least 3 characters." })
+    }
+    if (!trimmedCategory) {
+      return res.status(400).json({ error: "Please select a Category." })
+    }
+    if (trimmedShort.length < 10) {
+      return res
+        .status(400)
+        .json({ error: "Short Description must be at least 10 characters." })
+    }
+    if (trimmedFull.length < 30) {
+      return res
+        .status(400)
+        .json({ error: "Full Description must be at least 30 characters." })
+    }
+    if (!trimmedThumb) {
+      return res.status(400).json({ error: "Thumbnail Image is required." })
+    }
+
+    const validPreviews = Array.isArray(previewImages)
+      ? previewImages
+          .map((u) => (typeof u === "string" ? u.trim() : ""))
+          .filter(Boolean)
+      : []
+
+    if (validPreviews.length === 0) {
+      return res
+        .status(400)
+        .json({ error: "At least one Preview Image is required." })
+    }
+
+    if (!trimmedStorageKey) {
+      return res
+        .status(400)
+        .json({ error: "Digital Product File upload is required." })
+    }
+
+    const safeFilePath = path.resolve(PRIVATE_UPLOADS_DIR, trimmedStorageKey)
+    if (
+      !safeFilePath.startsWith(PRIVATE_UPLOADS_DIR) ||
+      !fs.existsSync(safeFilePath)
+    ) {
+      return res.status(400).json({
+        error:
+          "Uploaded product file storage key is invalid or missing on server.",
+      })
+    }
+
+    if (!PERMITTED_FILE_TYPES.has(normalizedFileType)) {
+      return res.status(400).json({
+        error: `Invalid File Type. Permitted: ${Array.from(PERMITTED_FILE_TYPES).join(", ")}`,
+      })
+    }
+    if (!trimmedFileSize) {
+      return res.status(400).json({ error: "File Size is required." })
+    }
+
+    const numericPrice = Number(price)
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      return res
+        .status(400)
+        .json({ error: "Regular Price must be greater than 0." })
+    }
+
+    let numericDiscount = null
+    if (
+      discountPrice !== undefined &&
+      discountPrice !== null &&
+      discountPrice !== ""
+    ) {
+      numericDiscount = Number(discountPrice)
+      if (
+        !Number.isFinite(numericDiscount) ||
+        numericDiscount < 0 ||
+        numericDiscount >= numericPrice
+      ) {
+        return res.status(400).json({
+          error:
+            "Discount Price must be 0 or higher and less than Regular Price.",
+        })
+      }
+    }
+
+    const normalizedTags = Array.isArray(tags)
+      ? tags.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean)
+      : typeof tags === "string"
+        ? tags
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : []
+
+    if (normalizedTags.length === 0) {
+      return res.status(400).json({ error: "Please add at least one tag." })
+    }
+
+    const db = getDB()
+    const activeCategory = await db
+      .collection("categories")
+      .findOne({ name: trimmedCategory, isActive: true })
+
+    if (!activeCategory) {
+      return res
+        .status(400)
+        .json({ error: "Selected category is not an active category." })
+    }
+
+    const now = new Date().toISOString()
+
+    // Always force Pending status; Sellers cannot approve their own products
+    const productDoc = {
+      sellerId: req.user.id,
+      sellerName: req.user.name,
+      name: trimmedName,
+      category: activeCategory.name,
+      shortDescription: trimmedShort,
+      fullDescription: trimmedFull,
+      thumbnail: trimmedThumb,
+      previewImages: validPreviews,
+      storageKey: trimmedStorageKey,
+      price: Number(numericPrice.toFixed(2)),
+      discountPrice:
+        numericDiscount !== null ? Number(numericDiscount.toFixed(2)) : null,
+      tags: normalizedTags,
+      fileType: normalizedFileType,
+      fileSize: trimmedFileSize,
+      status: "Pending",
+      rejectionReason: null,
+      totalSales: 0,
+      averageRating: 0,
+      reviewCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    const result = await db.collection("products").insertOne(productDoc)
+
+    return res.status(201).json({
+      product: {
+        id: result.insertedId.toString(),
+        ...productDoc,
+      },
+    })
+  } catch (err) {
+    console.error("POST /api/seller/products error:", err)
+    return res.status(500).json({ error: "Failed to create product" })
+  }
+})
 
 app.listen(port, () => {
   console.log(`PixelMart backend listening on port ${port}`)
